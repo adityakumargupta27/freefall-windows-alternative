@@ -16,7 +16,7 @@ using System.Speech.Recognition;
 using System.Runtime.InteropServices;
 using System.Net;
 using System.Net.Sockets;
-using Microsoft.Win32;
+
 using System.Collections.Generic;
 class Notch
 {
@@ -28,10 +28,9 @@ class Notch
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Freefall");
     static string cfg = Path.Combine(data, "notch.dat"),
                   log = Path.Combine(Environment.CurrentDirectory, "notch-test.txt");
-    static string[] providers = { "Offline", "OpenAI", "Gemini", "Anthropic", "OpenRouter" },
-                    defaults = { "", "gpt-4.1", "gemini-2.5-flash", "claude-sonnet-4-6",
-                                 "anthropic/claude-sonnet-4.6" };
-    const string reg = @"SoftwareMicrosoftWindowsCurrentVersionRun";
+    static string[] providers = { "Offline", "OpenAI", "Gemini", "Anthropic", "OpenRouter", "OpenCode" }, defaults = {
+        "", "gpt-4.1", "gemini-2.5-flash", "claude-sonnet-4-6", "anthropic/claude-sonnet-4.6", "mimo-v2.6-flash-free"
+    };
     Window w;
     TextBox task, model;
     ComboBox provider, mode, target;
@@ -80,6 +79,7 @@ class Notch
                 Apps();
         }
     }
+    const string DesktopGuide = "Entire display (guide only)";
     void Apps()
     {
         var old = target.SelectedItem as string;
@@ -99,6 +99,7 @@ class Notch
             {
                 p.Dispose();
             }
+        names.Add(DesktopGuide);
         target.ItemsSource = names;
         target.SelectedItem = old;
     }
@@ -124,8 +125,6 @@ class Notch
         secret.Password = key;
         C<CheckBox>("auto").IsChecked = autoRun;
         C<CheckBox>("read").IsChecked = readAloud;
-        using (var r = Registry.CurrentUser.OpenSubKey(reg)) C<CheckBox>("startup").IsChecked =
-            r != null && r.GetValue("FreefallNotch") != null;
         Say("English dictation uses your Windows microphone.");
     }
     void Save()
@@ -145,13 +144,6 @@ class Notch
         File.WriteAllBytes(cfg, ProtectedData.Protect(
                                     Encoding.UTF8.GetBytes(n + "\n" + m + "\n" + k + "\n" + autoRun + "\n" + readAloud),
                                     null, DataProtectionScope.CurrentUser));
-        using (var r = Registry.CurrentUser.CreateSubKey(reg))
-        {
-            if (C<CheckBox>("startup").IsChecked == true)
-                r.SetValue("FreefallNotch", "\"" + Assembly.GetExecutingAssembly().Location + "\"");
-            else
-                r.DeleteValue("FreefallNotch", false);
-        }
         vendor = n;
         id = m;
         key = k;
@@ -163,14 +155,21 @@ class Notch
     {
         listening = on;
         C<TextBlock>("micLabel").Text = on ? "Cancel" : "Speak";
-        C<TextBlock>("brand").Text = on ? "Listening" : "Freefall";
-        foreach (string n in new[] { "settings", "run", "demo" })
+        C<TextBlock>("brand").Text = on ? "■ Stop mic" : session ? "■ Stop" : "Freefall";
+        foreach (string n in new[] { "settings", "run", "demo", "grid" })
             C<Button>(n).IsEnabled = !on;
     }
     static Grammar Commands()
     {
-        return new Grammar(
-            new Choices("open calculator", "open notepad", "what time is it", "open settings", "open file explorer"));
+        var commands = new List<string> { "open calculator", "open notepad",       "what time is it",
+                                          "open settings",   "open file explorer", "show grid",
+                                          "hide grid",       "stop listening",     "click here" };
+        foreach (string word in digits)
+        {
+            commands.Add("zoom " + word);
+            commands.Add("point " + word);
+        }
+        return new Grammar(new Choices(commands.ToArray()));
     }
     void Speak(string text)
     {
@@ -188,6 +187,196 @@ class Notch
             Say(text + " (Voice playback unavailable.)");
         }
     }
+    // Explicit local navigation. No screen pixels or model requests are used here.
+    Window grid;
+    Rect area;
+    int depth, sessionVersion;
+    bool session, cancelling;
+    DateTime pointUntil;
+    [StructLayout(LayoutKind.Sequential)]
+    struct Pos
+    {
+        public int X, Y;
+    }
+    Pos lastPoint;
+    [DllImport("user32.dll")]
+    static extern bool GetCursorPos(out Pos point);
+    static readonly string[] digits = { "one", "two", "three", "four", "five", "six", "seven", "eight", "nine" };
+    [DllImport("user32.dll")]
+    static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")]
+    static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
+    static Rect Cell(Rect parent, int i)
+    {
+        double dx = parent.Width / 3, dy = parent.Height / 3;
+        return new Rect(parent.X + i % 3 * dx, parent.Y + i / 3 * dy, dx, dy);
+    }
+    void ClearGrid()
+    {
+        if (grid != null)
+            grid.Close();
+        grid = null;
+    }
+    void DrawGrid()
+    {
+        ClearGrid();
+        var cells = new System.Windows.Controls.Primitives.UniformGrid { Columns = 3, Rows = 3 };
+        for (int i = 0; i < 9; i++)
+        {
+            var number = new TextBlock { Text = (i + 1).ToString(),
+                                         FontSize = depth > 1 ? 12 : 20,
+                                         Foreground = System.Windows.Media.Brushes.White,
+                                         FontWeight = FontWeights.Bold,
+                                         HorizontalAlignment = HorizontalAlignment.Center,
+                                         VerticalAlignment = VerticalAlignment.Center };
+            var label = new Border { CornerRadius = new CornerRadius(7),
+                                     Background = new System.Windows.Media.SolidColorBrush(
+                                         System.Windows.Media.Color.FromArgb(195, 25, 29, 44)),
+                                     Child = number,
+                                     HorizontalAlignment = HorizontalAlignment.Center,
+                                     VerticalAlignment = VerticalAlignment.Center,
+                                     Padding = new Thickness(depth > 1 ? 2 : 7, 1, depth > 1 ? 2 : 7, 1) };
+            cells.Children.Add(new Border { BorderThickness = new Thickness(1),
+                                            BorderBrush = System.Windows.Media.Brushes.Coral, Child = label });
+        }
+        grid = new Window { WindowStyle = WindowStyle.None,
+                            AllowsTransparency = true,
+                            ResizeMode = ResizeMode.NoResize,
+                            Background = System.Windows.Media.Brushes.Transparent,
+                            ShowActivated = false,
+                            ShowInTaskbar = false,
+                            Topmost = true,
+                            Left = area.X,
+                            Top = area.Y,
+                            Width = area.Width,
+                            Height = area.Height,
+                            Content = cells };
+        grid.Show();
+        w.Topmost = false;
+        w.Topmost = true;
+    }
+    bool Navigate(string t)
+    {
+        if (t == "click here")
+        {
+            Pos current;
+            if (DateTime.UtcNow < pointUntil && GetCursorPos(out current) && current.X == lastPoint.X &&
+                current.Y == lastPoint.Y)
+            {
+                pointUntil = DateTime.MinValue;
+                mouse_event(2, 0, 0, 0, UIntPtr.Zero);
+                mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+            }
+            else
+            {
+                Expand(true);
+                Say("Point to a grid cell first. Click expires after 12 seconds or if the pointer moves.");
+            }
+            return true;
+        }
+        pointUntil = DateTime.MinValue;
+        if (t == "show grid")
+        {
+            area = new Rect(0, 0, SystemParameters.PrimaryScreenWidth, SystemParameters.PrimaryScreenHeight);
+            depth = 0;
+            DrawGrid();
+            Expand(false);
+            return true;
+        }
+        if (grid == null)
+            return false;
+        if (t == "hide grid" || t == "stop listening")
+        {
+            EndSession();
+            return true;
+        }
+        var parts = t.Split(' ');
+        int i = parts.Length == 2 ? Array.IndexOf(digits, parts[1]) : -1;
+        if (parts.Length == 2 && Regex.IsMatch(parts[1], "^[1-9]$"))
+            i = int.Parse(parts[1]) - 1;
+        if (i >= 0 && (parts[0] == "zoom" || parts[0] == "point"))
+        {
+            area = Cell(area, i);
+            if (parts[0] == "zoom" && depth < 2)
+            {
+                depth++;
+                DrawGrid();
+                Expand(false);
+                return true;
+            }
+            var pt = grid.PointToScreen(
+                new Point(grid.ActualWidth * ((i % 3) + 0.5) / 3, grid.ActualHeight * ((i / 3) + 0.5) / 3));
+            ClearGrid();
+            Expand(false);
+            if (SetCursorPos((int)Math.Round(pt.X), (int)Math.Round(pt.Y)) && GetCursorPos(out lastPoint))
+                pointUntil = DateTime.UtcNow.AddSeconds(12);
+            return true;
+        }
+        ClearGrid();
+        Say("Grid closed. Say show grid to start again.");
+        return true;
+    }
+    void EndSession()
+    {
+        pointUntil = DateTime.MinValue;
+        session = false;
+        C<TextBlock>("brand").Text = "Freefall";
+        sessionVersion++;
+        ClearGrid();
+        C<Button>("session").Content = "Voice session";
+        if (listening && speech != null)
+        {
+            cancelling = true;
+            speech.RecognizeAsyncCancel();
+        }
+        if (narrator != null)
+            narrator.SpeakAsyncCancelAll();
+        if (busy)
+            Stop();
+        Say("Stopped.");
+    }
+    async void NextTurn()
+    {
+        if (!session || busy || listening)
+            return;
+        int version = ++sessionVersion;
+        await Task.Delay(550);
+        while (session && version == sessionVersion && narrator != null &&
+               narrator.State == System.Speech.Synthesis.SynthesizerState.Speaking)
+            await Task.Delay(150);
+        if (session && version == sessionVersion && !busy && !listening)
+            Mic();
+    }
+    void BeginSession()
+    {
+        if (session || listening || busy)
+        {
+            EndSession();
+            return;
+        }
+        session = true;
+        sessionVersion++;
+        C<Button>("session").Content = "End session";
+        Mic();
+    }
+    void VoiceResult(RecognitionResult result)
+    {
+        task.Text = result.Text;
+        if (result.Text.TrimEnd('.').ToLowerInvariant() == "stop listening")
+        {
+            EndSession();
+            return;
+        }
+        if (!autoRun || result.Confidence < 0.72f)
+        {
+            EndSession();
+            Expand(true);
+            Say("Review the words, then press Run command.");
+            return;
+        }
+        Run();
+        NextTurn();
+    }
     void Mic()
     {
         if (busy)
@@ -199,8 +388,11 @@ class Notch
         }
         if (narrator != null)
             narrator.SpeakAsyncCancelAll();
-        Expand(true);
-        Home();
+        if (!session || open)
+        {
+            Expand(true);
+            Home();
+        }
         try
         {
             if (speech == null)
@@ -210,28 +402,32 @@ class Notch
                 speech.LoadGrammar(new DictationGrammar());
                 speech.InitialSilenceTimeout = TimeSpan.FromSeconds(7);
                 speech.EndSilenceTimeout = TimeSpan.FromMilliseconds(950);
+                speech.SpeechHypothesized += (sender, hyp) =>
+                    w.Dispatcher.BeginInvoke(new Action(() =>
+                                                        {
+                                                            if (listening && open)
+                                                                Say("Hearing… " + hyp.Result.Text);
+                                                        }));
                 speech.RecognizeCompleted += (s, e) => w.Dispatcher.BeginInvoke(
                     new Action(() =>
                                {
                                    Listen(false);
                                    speech.SetInputToNull();
-                                   if (e.Cancelled)
+                                   if (e.Cancelled || cancelling)
                                    {
-                                       Say("Listening stopped.");
+                                       EndSession();
                                        return;
                                    }
                                    if (e.Error != null || e.Result == null)
                                    {
+                                       EndSession();
                                        Say("I didn’t catch that. Check your microphone and try again.");
                                        return;
                                    }
-                                   task.Text = e.Result.Text;
-                                   if (autoRun && e.Result.Confidence >= 0.72f)
-                                       Run();
-                                   else
-                                       Say("Check the words, then press Run command.");
+                                   VoiceResult(e.Result);
                                }));
             }
+            cancelling = false;
             speech.SetInputToDefaultAudioDevice();
             Listen(true);
             Say("Listening… speak now, then pause.");
@@ -245,6 +441,7 @@ class Notch
                 speech = null;
             }
             Listen(false);
+            EndSession();
             Say("Microphone unavailable. " + e.Message);
         }
     }
@@ -256,6 +453,8 @@ class Notch
             Say("Click Speak or type a command first.");
             return;
         }
+        if (Navigate(t.TrimEnd('.', '?', '!').ToLowerInvariant()))
+            return;
         string app = null;
         switch (t.TrimEnd('.', '?', '!').ToLowerInvariant())
         {
@@ -269,6 +468,7 @@ class Notch
             app = "explorer.exe";
             break;
         case "open settings":
+            EndSession();
             Prefs();
             return;
         case "what time is it":
@@ -296,6 +496,11 @@ class Notch
             Say("Choose an open app to share, then run again.");
             return;
         }
+        if ((string)target.SelectedItem == DesktopGuide && mode.SelectedIndex == 1)
+        {
+            Say("Choose Dry-run for whole-screen guidance. Background actions require one app.");
+            return;
+        }
         Work(false);
     }
     string token, url;
@@ -315,7 +520,13 @@ class Notch
                 i.EnvironmentVariables.Remove(k);
         i.EnvironmentVariables["FREEFALL_OWNER_TOKEN"] = token;
         i.EnvironmentVariables["FREEFALL_OWNER_BRAIN"] = url;
-        if (ai)
+        if (providers[vendor] == "OpenCode")
+        {
+            i.EnvironmentVariables["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"] = "https://opencode.ai/inference/openai/v1";
+            if (ai)
+                i.EnvironmentVariables["OPENAI_COMPATIBLE_API_KEY"] = key;
+        }
+        else if (ai)
             i.EnvironmentVariables[providers[vendor].ToUpperInvariant() + "_API_KEY"] = key;
         return Process.Start(i);
     }
@@ -372,7 +583,9 @@ class Notch
         brain = Start(
             @"brain\python\python.exe",
             "-I -B -m freefall.cli serve --host 127.0.0.1 --port " + port + " --only-named-hosted --provider " +
-                (demo ? "fake:demo --decider fake --stt fake:search" : providers[vendor].ToLowerInvariant() + ":" + id),
+                (demo ? "fake:demo --decider fake --stt fake:search"
+                      : (providers[vendor] == "OpenCode" ? "openai-compatible" : providers[vendor].ToLowerInvariant()) +
+                            ":" + id),
             !demo);
         var err = brain.StandardError.ReadToEndAsync();
         brain.BeginOutputReadLine();
@@ -397,20 +610,27 @@ class Notch
             throw new Exception("Could not verify the local Freefall service.");
         string services = probe.Split('\n').First(x => x.StartsWith("hosted services"));
 
+        bool desktop = app == DesktopGuide;
         if (!demo)
         {
+            if (testing)
+                return services;
             if (services.StartsWith("hosted services: none"))
                 throw new Exception("Check your provider configuration.");
             bool yes = w.Dispatcher.Invoke(
-                () => MessageBox.Show(w,
-                                      services + "\n\nShare screenshots and app text from " + app +
-                                          (" and your command with these services? Freefall targets the topmost " +
-                                           "instance of this app.\n\n") +
-                                          (act ? "Allow clicks and typing in " + app + " for this task?"
-                                               : "Preview only. No clicks or typing.") +
-                                          "\n\n" + text,
-                                      "Freefall • Confirm task", MessageBoxButton.YesNo, MessageBoxImage.Question,
-                                      MessageBoxResult.No) == MessageBoxResult.Yes);
+                () => MessageBox.Show(
+                          w,
+                          services +
+                              (desktop ? "\n\nShare your ENTIRE display, visible app text and command with these " +
+                                             "services? Close private windows first.\n\n"
+                                       : "\n\nShare screenshots and app text from " + app +
+                                             (" and your command with these services? Freefall targets the topmost " +
+                                              "instance of this app.\n\n")) +
+                              (act ? "Allow clicks and typing in " + app + " for this task?"
+                                   : "Preview only. No clicks or typing.") +
+                              "\n\n" + text,
+                          "Freefall • Confirm task", MessageBoxButton.YesNo, MessageBoxImage.Question,
+                          MessageBoxResult.No) == MessageBoxResult.Yes);
             if (!yes || cancel || brain.HasExited)
                 return "Cancelled. No screen shared.";
             w.Dispatcher.Invoke(() =>
@@ -420,7 +640,9 @@ class Notch
                                 });
         }
         var output =
-            Client((demo ? "--fake" : "--yes --private " + Quote(app) + " --mode " + (act ? "background" : "dry-run")) +
+            Client((demo      ? "--fake"
+                    : desktop ? "--yes --mode guide"
+                              : "--yes --private " + Quote(app) + " --mode " + (act ? "background" : "dry-run")) +
                    " --seconds 80 --text " + Quote(text));
         var lines = output.Split('\n')
                         .Where(x => x.StartsWith("say: ") || x.StartsWith("stopped:"))
@@ -445,7 +667,7 @@ class Notch
         }
         busy = true;
         cancel = false;
-        C<TextBlock>("brand").Text = "Working";
+        C<TextBlock>("brand").Text = "■ Stop task";
         Show("stop", true);
         foreach (string n in new[] { "settings", "mic", "run", "demo", "options", "task" })
             C<FrameworkElement>(n).IsEnabled = false;
@@ -478,6 +700,8 @@ class Notch
         Say(cancel ? "Stopped." : result);
         if (!cancel)
             Speak(spokenReply);
+        if (!cancel && session)
+            NextTurn();
         if (testing)
         {
             File.AppendAllText(log, result);
@@ -545,13 +769,37 @@ class Notch
             {
                 vendor = 0;
             }
-        Click("toggle", () => Expand(!open));
+        Click("toggle", () =>
+                        {
+                            if (busy || session || listening || grid != null)
+                                EndSession();
+                            else
+                                Expand(!open);
+                        });
+        Click("session", BeginSession);
+        Click("grid", () =>
+                      {
+                          if (busy || listening)
+                              return;
+                          Navigate("show grid");
+                          BeginSession();
+                      });
         Click("hide", () => Expand(false));
-        Click("mic", Mic);
+        Click("mic", () =>
+                     {
+                         if (session || listening)
+                             EndSession();
+                         else
+                             Mic();
+                     });
         Click("run", Run);
         Click("demo", () => Work(true));
-        Click("stop", Stop);
-        Click("settings", Prefs);
+        Click("stop", EndSession);
+        Click("settings", () =>
+                          {
+                              EndSession();
+                              Prefs();
+                          });
         Click("save", Save);
         Click("back", Home);
         Click("quit", () => w.Close());
@@ -567,17 +815,15 @@ class Notch
         {
             if (e.Key == System.Windows.Input.Key.Escape)
             {
-                if (listening)
-                    Mic();
-                else if (busy)
-                    Stop();
+                if (session || busy || listening || grid != null)
+                    EndSession();
                 else
                     Expand(false);
             }
         };
         w.Closed += (s, e) =>
         {
-            Stop();
+            EndSession();
             if (speech != null)
                 speech.Dispose();
             if (narrator != null)
@@ -592,7 +838,10 @@ class Notch
                 if (msg == 0x312)
                 {
                     handled = true;
-                    Mic();
+                    if (session || busy || listening || grid != null)
+                        EndSession();
+                    else
+                        Mic();
                 }
                 return IntPtr.Zero;
             });
@@ -626,6 +875,9 @@ class Notch
                     id = "";
                     Home();
                 }
+                var testCell = Cell(new Rect(0, 0, 900, 600), 8);
+                if (testCell.X != 600 || testCell.Y != 400 || testCell.Width != 300)
+                    throw new Exception("Grid geometry failed");
                 task.Text = "what time is it";
                 Run();
                 File.WriteAllText(log, "Shortcut " + hot + " UI " + w.Width + " " + C<TextBlock>("status").Text + "\n");
@@ -634,24 +886,46 @@ class Notch
                     using (var sp = new SpeechRecognitionEngine(new System.Globalization.CultureInfo("en-US")))
                     {
                         sp.LoadGrammar(new DictationGrammar());
-                        using (var stream = new MemoryStream()) using (
-                            var synth = new System.Speech.Synthesis.SpeechSynthesizer())
-                        {
-                            synth.SetOutputToWaveStream(stream);
-                            synth.Speak("open calculator");
-                            synth.SetOutputToNull();
-                            stream.Position = 0;
-                            sp.LoadGrammar(Commands());
-                            sp.SetInputToWaveStream(stream);
-                            var result = sp.Recognize();
-                            File.AppendAllText(log, "Voice: " + (result == null ? "unrecognized" : result.Text) + "\n");
-                        }
+                        sp.LoadGrammar(Commands());
+                        foreach (string phrase in new[] { "open calculator", "zoom five", "point three", "click here",
+                                                          "stop listening" })
+                            using (var stream = new MemoryStream()) using (
+                                var synth = new System.Speech.Synthesis.SpeechSynthesizer())
+                            {
+                                synth.SetOutputToWaveStream(stream);
+                                synth.Speak(phrase);
+                                synth.SetOutputToNull();
+                                stream.Position = 0;
+
+                                sp.SetInputToWaveStream(stream);
+                                var result = sp.Recognize();
+                                sp.SetInputToNull();
+                                File.AppendAllText(log,
+                                                   "Voice: " + (result == null ? "unrecognized" : result.Text) + "\n");
+                            }
                         File.AppendAllText(log, "Synthetic speech test finished\n");
                     }
                 }
                 catch (Exception ex)
                 {
                     File.AppendAllText(log, ex.Message + "\n");
+                }
+                vendor = Array.IndexOf(providers, "OpenCode");
+                id = defaults[vendor];
+                key = "offline-placeholder";
+                try
+                {
+                    File.AppendAllText(log, await Task.Run(() => Execute(false, "", "", false)) + "\n");
+                }
+                catch (Exception ex)
+                {
+                    File.AppendAllText(log, ex.Message + "\n");
+                }
+                finally
+                {
+                    Kill(brain);
+                    vendor = 0;
+                    key = id = "";
                 }
                 Work(true);
             };
